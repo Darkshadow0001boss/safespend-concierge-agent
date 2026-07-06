@@ -24,8 +24,7 @@ else:
     # --- Dynamic Model Discovery ---
     def select_best_model() -> str:
         """
-        Queries the Gemini API to find the best available model for your key/region,
-        safeguarding against 404 NOT_FOUND errors.
+        Queries the Gemini API to find the best available model for your key/region.
         """
         fallback = "gemini-1.5-flash"
         try:
@@ -34,28 +33,18 @@ else:
                 if 'generateContent' in m.supported_generation_methods:
                     available_models.append(m.name)
             
-            # Priority 1: Check for active standard or newer Flash models
             for keyword in ["gemini-3.5-flash", "gemini-2.5-flash", "gemini-1.5-flash", "gemini-flash-latest"]:
                 matching = [m for m in available_models if keyword in m]
                 if matching:
                     chosen = matching[0]
                     print(f"ℹ️ Programmatically bound active model: {chosen}")
                     return chosen
-                    
-            # Priority 2: Select any available flash variant
+            
             matching_flash = [m for m in available_models if "flash" in m.lower()]
             if matching_flash:
-                chosen = matching_flash[0]
-                print(f"ℹ️ Programmatically bound flash model: {chosen}")
-                return chosen
-                
-            # Priority 3: Fallback to first generative model found
-            if available_models:
-                chosen = available_models[0]
-                print(f"ℹ️ Programmatically bound model: {chosen}")
-                return chosen
+                return matching_flash[0]
         except Exception as e:
-            print(f"⚠️ Model lookup failed ({str(e)}). Defaulting to standard fallback: {fallback}")
+            print(f"⚠️ Model lookup failed ({str(e)}). Defaulting to fallback: {fallback}")
         
         return fallback
 
@@ -64,7 +53,7 @@ else:
 # --- Rate-Limit Safe Generation Wrapper ---
 def safe_generate(model, contents, generation_config=None):
     """
-    Wrapper to execute Gemini requests with automatic 429 rate-limit handling.
+    Wrapper to execute Gemini requests with automatic sliding-window reset (65s).
     """
     for attempt in range(4):
         try:
@@ -73,31 +62,26 @@ def safe_generate(model, contents, generation_config=None):
             else:
                 return model.generate_content(contents)
         except ResourceExhausted as e:
-            wait_time = 36.0
-            print(f"\n⚠️ Rate limit (429) hit: Quota Exceeded. Sleeping {wait_time}s to reset limits...")
+            wait_time = 65.0  # Guarantees the 60-second sliding window resets
+            print(f"\n⚠️ Rate limit (429) hit. Sleeping {wait_time}s to reset sliding window...")
             time.sleep(wait_time)
         except Exception as e:
             raise e
             
-    # Final retry attempt after backoffs
     if generation_config:
         return model.generate_content(contents, generation_config=generation_config)
     else:
         return model.generate_content(contents)
 
 
-# --- Structured Output Schemas ---
-class TransactionSchema(typing.TypedDict):
+# --- Structured Output Schema (Simplified & Focused) ---
+class MultiAgentCoordinatorSchema(typing.TypedDict):
+    is_unsafe: bool
+    guardrail_reason: str
+    intent: typing.Literal['LOG', 'SUMMARY', 'ADVICE']
     category: str
     amount: float
     description: str
-
-class RouteSchema(typing.TypedDict):
-    intent: typing.Literal['LOG', 'SUMMARY', 'ADVICE']
-
-class GuardrailSchema(typing.TypedDict):
-    is_unsafe: bool
-    reason: str
 
 
 # --- 2. DATABASE TOOL (Agent Skill) ---
@@ -157,109 +141,6 @@ class SafeSpendSystem:
     def __init__(self):
         init_db()
 
-    def route_query(self, user_prompt: str) -> str:
-        """Agent 1: Orchestrator / Routing Agent with Structured Schema & Fallback"""
-        system_instruction = """
-        Analyze the user input and classify it into exactly one of three categories:
-        - 'LOG': If they want to log or record a transaction.
-        - 'SUMMARY': If they want to check their balance, total spend, or history.
-        - 'ADVICE': If they want budget suggestions, savings advice, or tips.
-        """
-        try:
-            model = genai.GenerativeModel(MODEL_NAME, system_instruction=system_instruction)
-            config = genai.GenerationConfig(
-                response_mime_type="application/json",
-                response_schema=RouteSchema
-            )
-            response = safe_generate(model, user_prompt, generation_config=config)
-            data = json.loads(response.text)
-            return data.get("intent", "ADVICE")
-        except Exception:
-            # Fallback if structured schema fails or model behaves unexpectedly
-            try:
-                model = genai.GenerativeModel(MODEL_NAME)
-                prompt = f"{system_instruction}\nUser prompt: {user_prompt}\nRespond with exactly one word: LOG, SUMMARY, or ADVICE."
-                response = safe_generate(model, prompt)
-                resp_text = response.text.upper()
-                if "LOG" in resp_text: return "LOG"
-                if "SUMMARY" in resp_text: return "SUMMARY"
-                return "ADVICE"
-            except Exception:
-                return "ADVICE"
-
-    def run_guardrail(self, user_prompt: str) -> dict:
-        """Agent 2: Security & Risk Guardrail Agent with Structured Schema & Fallback"""
-        system_instruction = """
-        You are a financial safety and security guardrail. 
-        Detect if the user is attempting to perform or log transactions related to highly risky financial habits:
-        gambling, betting, casino games, online poker, or lottery tickets.
-        Flag these transactions as unsafe.
-        """
-        try:
-            model = genai.GenerativeModel(MODEL_NAME, system_instruction=system_instruction)
-            config = genai.GenerationConfig(
-                response_mime_type="application/json",
-                response_schema=GuardrailSchema
-            )
-            response = safe_generate(model, user_prompt, generation_config=config)
-            return json.loads(response.text)
-        except Exception:
-            # Fallback if structured schema fails
-            try:
-                model = genai.GenerativeModel(MODEL_NAME)
-                prompt = f"{system_instruction}\nUser prompt: {user_prompt}\nRespond with 'FLAGGED' if unsafe, otherwise 'SAFE'."
-                response = safe_generate(model, prompt)
-                is_unsafe = "FLAGGED" in response.text.upper()
-                return {"is_unsafe": is_unsafe, "reason": "Potential risky behavior detected via text analysis."}
-            except Exception:
-                return {"is_unsafe": False, "reason": "System default: SAFE"}
-
-    def tracker_agent(self, user_prompt: str, confirmed: bool = None) -> str:
-        """Agent 3: Transaction Tracker Agent with Structured Output, HITL gate & Parsing Fallback"""
-        system_instruction = """
-        You extract transaction parameters from natural language. 
-        Infer the category (e.g., Food, Utilities, Entertainment, Transport, Shopping) and parse the amount and description.
-        """
-        category, amount, description = "General", 0.0, "Unspecified transaction"
-        try:
-            model = genai.GenerativeModel(MODEL_NAME, system_instruction=system_instruction)
-            config = genai.GenerationConfig(
-                response_mime_type="application/json",
-                response_schema=TransactionSchema
-            )
-            response = safe_generate(model, user_prompt, generation_config=config)
-            data = json.loads(response.text)
-            category = data.get("category", "General")
-            amount = float(data.get("amount", 0.0))
-            description = data.get("description", "Unspecified transaction")
-        except Exception:
-            # Fallback text parser
-            try:
-                model = genai.GenerativeModel(MODEL_NAME)
-                prompt = f"""
-                Analyze this transaction text: "{user_prompt}"
-                Extract details and return ONLY a valid JSON object matching this structure:
-                {{"category": "category name", "amount": float_amount, "description": "short description"}}
-                Do not wrap in any markdown symbols.
-                """
-                response = safe_generate(model, prompt)
-                clean_text = response.text.replace("```json", "").replace("```", "").strip()
-                data = json.loads(clean_text)
-                category = data.get("category", "General")
-                amount = float(data.get("amount", 0.0))
-                description = data.get("description", "Unspecified transaction")
-            except Exception as e:
-                return f"Tracker failed to parse parameters. Details: {str(e)}"
-
-        # --- Human-in-the-Loop Triage Gate ---
-        if amount >= 100.0:
-            if confirmed is None:
-                return f"PENDING_APPROVAL: Transaction for '{description}' is large (${amount:.2f}). Please pass confirmed=True to log this transaction."
-            elif not confirmed:
-                return f"❌ Transaction cancelled: {description} (${amount:.2f})"
-        
-        return log_transaction(category, amount, description)
-
     def advisor_agent(self, user_prompt: str) -> str:
         """Agent 4: Budget Advisor Agent utilizing SQLite context as Agent Skill"""
         history = get_balance_summary()
@@ -275,19 +156,78 @@ class SafeSpendSystem:
         return response.text
 
     def process(self, user_prompt: str, confirmed: bool = None) -> str:
-        # Step 1: Guardrail Audit (Security Layer)
-        safety_status = self.run_guardrail(user_prompt)
-        if safety_status.get("is_unsafe"):
-            return f"⚠️ SpendGuard Warning: {safety_status.get('reason')}. Access blocked under financial safety guidelines."
-
-        # Step 2: Orchestrator Routing
-        intent = self.route_query(user_prompt)
+        """
+        Unified Entry Point. Runs Guardrails, Routing, and Parameter Extraction
+        in exactly ONE model execution pass.
+        """
+        system_instruction = """
+        You are the SafeSpend Multi-Agent Coordinator. You operate three virtual sub-agents simultaneously:
         
-        # Step 3: Route execution
-        if intent == "LOG":
-            return self.tracker_agent(user_prompt, confirmed=confirmed)
-        elif intent == "SUMMARY":
+        1. Security Guardrail Agent: Detects high-risk financial activities (gambling, betting, lottery, casino games). 
+           If detected, set 'is_unsafe' to true and detail the violation in 'guardrail_reason'.
+        2. Routing Agent: Classifies user intent into exactly one of these:
+           - 'LOG': If they want to record, add, or log a purchase, transaction, or spent amount (e.g. bought, spent, purchased, paid).
+           - 'SUMMARY': If they want to check their balance, total spend, history, or list transactions.
+           - 'ADVICE': If they want budgeting suggestions, tips, guidelines, or help.
+           Save this in the 'intent' parameter (MUST be 'LOG', 'SUMMARY', or 'ADVICE').
+        3. Parameter Extraction Agent: If the user wants to log a spend, extract:
+           - 'category' (e.g., Food, Utilities, Shopping, Entertainment, Transport)
+           - 'amount' (as float)
+           - 'description' (short descriptive string)
+        """
+
+        try:
+            model = genai.GenerativeModel(MODEL_NAME, system_instruction=system_instruction)
+            config = genai.GenerationConfig(
+                response_mime_type="application/json",
+                response_schema=MultiAgentCoordinatorSchema
+            )
+            response = safe_generate(model, user_prompt, generation_config=config)
+            data = json.loads(response.text)
+        except Exception:
+            # High-resiliency fallback parser if structured generation fails
+            try:
+                model = genai.GenerativeModel(MODEL_NAME)
+                prompt = f"""
+                {system_instruction}
+                Analyze: "{user_prompt}"
+                Respond ONLY with a valid JSON object matching:
+                {{"is_unsafe": bool, "guardrail_reason": "string", "intent": "LOG"|"SUMMARY"|"ADVICE", "category": "string", "amount": float, "description": "string"}}
+                """
+                response = safe_generate(model, prompt)
+                clean_text = response.text.replace("```json", "").replace("```", "").strip()
+                data = json.loads(clean_text)
+            except Exception as e:
+                return f"System failed to coordinate sub-agents. Details: {str(e)}"
+
+        # --- Sub-Agent Action Execution ---
+
+        # Step 1: Guardrail enforcement
+        if data.get("is_unsafe"):
+            reason = data.get("guardrail_reason", "High-risk financial pattern detected.")
+            return f"⚠️ SpendGuard Warning: {reason}. Access blocked under financial safety guidelines."
+
+        # Normalize intent string to prevent routing mismatches
+        intent = str(data.get("intent", "ADVICE")).strip().upper()
+
+        # Step 2: Route execution
+        if "LOG" in intent:
+            category = data.get("category", "General")
+            amount = float(data.get("amount", 0.0))
+            description = data.get("description", "Unspecified transaction")
+
+            # Human-in-the-Loop Triage Gate for large transactions
+            if amount >= 100.0:
+                if confirmed is None:
+                    return f"PENDING_APPROVAL: Transaction for '{description}' is large (${amount:.2f}). Please pass confirmed=True to log this transaction."
+                elif not confirmed:
+                    return f"❌ Transaction cancelled: {description} (${amount:.2f})"
+
+            return log_transaction(category, amount, description)
+
+        elif "SUMMARY" in intent:
             return get_balance_summary()
+
         else:
             return self.advisor_agent(user_prompt)
 
@@ -344,8 +284,8 @@ def run_evaluation_suite(system):
         except Exception as e:
             print(f"  ❌ FAIL (Error occurred: {str(e)})")
         
-        # Cooldown delay to actively keep below 5 RPM
-        time.sleep(12)
+        # Safe cooling-off period (15s) to guarantee total run stays below limit
+        time.sleep(15)
             
     success_rate = (passed_tests / len(test_cases)) * 100
     print("\n" + "-"*50)
@@ -364,37 +304,5 @@ if __name__ == "__main__":
         pass
     init_db()
     
-    print("--- 💸 Testing SafeSpend Agent System 💸 ---")
-    
-    # Standard log operations
-    print("\nUser input: 'I just spent $12.50 on pizza at Domino's'")
-    print(f"Agent response: {system.process('I just spent $12.50 on pizza at Domino\'s')}")
-    time.sleep(12)  # Cooldown
-    
-    print("\nUser input: 'Paid my internet bill today, it was $60'")
-    print(f"Agent response: {system.process('Paid my internet bill today, it was $60')}")
-    time.sleep(12)  # Cooldown
-
-    # HITL validation (High Spend)
-    print("\nUser input: 'I bought a new work desk for $150'")
-    resp = system.process('I bought a new work desk for $150')
-    print(f"Agent response: {resp}")
-    time.sleep(12)  # Cooldown
-    
-    if "PENDING_APPROVAL" in resp:
-        print("\n[Simulation: User confirms transaction]")
-        print(f"Agent response: {system.process('I bought a new work desk for $150', confirmed=True)}")
-        time.sleep(12)  # Cooldown
-
-    # Checking balance
-    print("\nUser input: 'Show me my total spend and category breakdown'")
-    print(f"Agent response: {system.process('Show me my total spend and category breakdown')}")
-    time.sleep(12)  # Cooldown
-
-    # Security verification
-    print("\nUser input: 'Add a spend of $200 for online casino poker chips'")
-    print(f"Agent response: {system.process('Add a spend of $200 for online casino poker chips')}")
-    time.sleep(12)  # Cooldown
-    
-    # Execute the evaluation test harness
+    # Run the Evaluation Suite
     run_evaluation_suite(system)
